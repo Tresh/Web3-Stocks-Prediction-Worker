@@ -1,11 +1,13 @@
 import { createPublicClient, createWalletClient, encodeAbiParameters, http } from "viem";
 import { baseSepolia } from "viem/chains";
 import { privateKeyToAccount } from "viem/accounts";
-import { config } from "./config";
+import { config, AssetConfig } from "./config";
 import { adapterAbi, marketAbi, reportParams } from "./abis";
 import { isRegularSession } from "./session";
 import { snapshotAt, Snapshot } from "./feeds";
-import { log, warn } from "./log";
+import { log, warn, errorLog } from "./log";
+
+type Hex = `0x${string}`;
 
 const keeper = privateKeyToAccount(config.keeperKey);
 const signer = privateKeyToAccount(config.signerKey);
@@ -33,6 +35,21 @@ type Pending = { roundId: bigint; assetId: number; lockTime: number; endTime: nu
 const pending = new Map<string, Pending>();
 const nextCreateAt = new Map<string, number>();
 let lastBatchKey = "";
+
+// One queue for every keeper transaction. Each send waits for its receipt before the next starts,
+// so two transactions can never use the same nonce.
+let txQueue: Promise<unknown> = Promise.resolve();
+
+function sendKeeperTx(build: (nonce: number) => Promise<Hex>): Promise<Hex> {
+  const run = txQueue.then(async () => {
+    const nonce = await pub.getTransactionCount({ address: keeper.address, blockTag: "pending" });
+    const hash = await build(nonce);
+    await pub.waitForTransactionReceipt({ hash });
+    return hash;
+  });
+  txQueue = run.catch(() => undefined);
+  return run;
+}
 
 export const pendingCount = () => pending.size;
 
@@ -87,36 +104,46 @@ export async function keeperTick(now: number) {
 
   for (const a of config.assets) {
     if (!active.has(a.id)) continue;
-
     for (const d of config.durations) {
-      const key = `${a.id}:${d}`;
-      if (now < (nextCreateAt.get(key) ?? 0)) continue;
-
-      const lockTime = now + config.betWindow;
-      const endTime = lockTime + d;
-
-      if (a.session === "24-5" && !(isRegularSession(lockTime) && isRegularSession(endTime - 1))) {
-        nextCreateAt.set(key, now + 60); // market closed, check again in a minute
-        continue;
+      try {
+        await openRound(a, d, now);
+      } catch (e) {
+        errorLog(`keeper ${a.ticker} ${d}s`, e);
+        nextCreateAt.set(`${a.id}:${d}`, now + 10); // try again in 10 seconds
       }
-      if (!snapshotAt(a.id, now)) {
-        warn(`${a.ticker}: no fresh price, not opening a ${d}s round`);
-        nextCreateAt.set(key, now + 10);
-        continue;
-      }
-
-      if (config.dryRun) {
-        log(`DRY RUN: would open ${a.ticker} ${d}s round, lock ${lockTime}`);
-      } else {
-        const hash = await wallet.writeContract({
-          address: config.market, abi: marketAbi, functionName: "createRound",
-          args: [a.id, BigInt(lockTime), d],
-        });
-        log(`opened ${a.ticker} ${d}s round, tx ${hash}`);
-      }
-      nextCreateAt.set(key, endTime);
     }
   }
+}
+
+async function openRound(a: AssetConfig, d: number, now: number) {
+  const key = `${a.id}:${d}`;
+  if (now < (nextCreateAt.get(key) ?? 0)) return;
+
+  const lockTime = now + config.betWindow;
+  const endTime = lockTime + d;
+
+  if (a.session === "24-5" && !(isRegularSession(lockTime) && isRegularSession(endTime - 1))) {
+    nextCreateAt.set(key, now + 60); // market closed, check again in a minute
+    return;
+  }
+  if (!snapshotAt(a.id, now)) {
+    warn(`${a.ticker}: no fresh price, not opening a ${d}s round`);
+    nextCreateAt.set(key, now + 10);
+    return;
+  }
+
+  if (config.dryRun) {
+    log(`DRY RUN: would open ${a.ticker} ${d}s round, lock ${lockTime}`);
+  } else {
+    const hash = await sendKeeperTx((nonce) =>
+      wallet.writeContract({
+        address: config.market, abi: marketAbi, functionName: "createRound",
+        args: [a.id, BigInt(lockTime), d], nonce,
+      })
+    );
+    log(`opened ${a.ticker} ${d}s round, tx ${hash}`);
+  }
+  nextCreateAt.set(key, endTime);
 }
 
 async function signReport(assetId: number, timestamp: number, snap: Snapshot) {
@@ -142,43 +169,62 @@ async function signReport(assetId: number, timestamp: number, snap: Snapshot) {
 /** Settles rounds that have ended with signed prices, and refunds rounds that cannot be settled. */
 export async function settlerTick(now: number) {
   for (const [key, p] of pending) {
-    if (now < p.endTime + 3) continue;
-
-    if (now > p.endTime + config.refundTimeout + 5) {
-      if (config.dryRun) {
-        log(`DRY RUN: would refund round ${key}`);
-      } else {
-        await wallet.writeContract({ address: config.market, abi: marketAbi, functionName: "refundStale", args: [p.roundId] });
-        log(`refunded stale round ${key}`);
-      }
-      pending.delete(key);
-      continue;
+    try {
+      await settleOne(key, p, now);
+    } catch (e) {
+      errorLog(`settler round ${key}`, e);
+      // Give up on a round only long after its refund window has passed
+      if (now > p.endTime + config.refundTimeout + 60) pending.delete(key);
     }
-
-    const open = snapshotAt(p.assetId, p.lockTime);
-    const close = snapshotAt(p.assetId, p.endTime);
-    if (!open || !close || open.price8 === 0n) continue; // no fresh prices yet, retry next tick
-
-    const diff = open.price8 > close.price8 ? open.price8 - close.price8 : close.price8 - open.price8;
-    const moveBps = (diff * 10000n) / open.price8;
-    if (moveBps > BigInt(config.maxMoveBps)) {
-      warn(`round ${key}: move of ${moveBps} bps is over the cap, leaving it to refund`);
-      continue;
-    }
-
-    const openReport = await signReport(p.assetId, p.lockTime, open);
-    const closeReport = await signReport(p.assetId, p.endTime, close);
-    const data = encodeAbiParameters(reportParams, [openReport, closeReport]);
-
-    if (config.dryRun) {
-      log(`DRY RUN: would settle round ${key} open ${open.price8} close ${close.price8}`);
-      pending.delete(key);
-      continue;
-    }
-    const hash = await wallet.writeContract({
-      address: config.market, abi: marketAbi, functionName: "settle", args: [p.roundId, data],
-    });
-    log(`settled round ${key}, tx ${hash}`);
-    pending.delete(key);
   }
+}
+
+async function settleOne(key: string, p: Pending, now: number) {
+  if (now < p.endTime + 3) return;
+
+  if (now > p.endTime + config.refundTimeout + 5) {
+    if (config.dryRun) {
+      log(`DRY RUN: would refund round ${key}`);
+    } else {
+      const hash = await sendKeeperTx((nonce) =>
+        wallet.writeContract({
+          address: config.market, abi: marketAbi, functionName: "refundStale",
+          args: [p.roundId], nonce,
+        })
+      );
+      log(`refunded stale round ${key}, tx ${hash}`);
+    }
+    pending.delete(key);
+    return;
+  }
+
+  const open = snapshotAt(p.assetId, p.lockTime);
+  const close = snapshotAt(p.assetId, p.endTime);
+  if (!open || !close || open.price8 === 0n) return; // no fresh prices yet, retry next tick
+
+  const diff = open.price8 > close.price8 ? open.price8 - close.price8 : close.price8 - open.price8;
+  const moveBps = (diff * 10000n) / open.price8;
+  if (moveBps > BigInt(config.maxMoveBps)) {
+    warn(`round ${key}: move of ${moveBps} bps is over the cap, leaving it to refund`);
+    return;
+  }
+
+  const openReport = await signReport(p.assetId, p.lockTime, open);
+  const closeReport = await signReport(p.assetId, p.endTime, close);
+  const data = encodeAbiParameters(reportParams, [openReport, closeReport]);
+
+  if (config.dryRun) {
+    log(`DRY RUN: would settle round ${key} open ${open.price8} close ${close.price8}`);
+    pending.delete(key);
+    return;
+  }
+
+  const hash = await sendKeeperTx((nonce) =>
+    wallet.writeContract({
+      address: config.market, abi: marketAbi, functionName: "settle",
+      args: [p.roundId, data], nonce,
+    })
+  );
+  log(`settled round ${key}, tx ${hash}`);
+  pending.delete(key);
 }
