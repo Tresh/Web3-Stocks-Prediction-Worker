@@ -12,6 +12,14 @@ const signer = privateKeyToAccount(config.signerKey);
 const pub = createPublicClient({ chain: baseSepolia, transport: http(config.baseSepoliaRpc) });
 const wallet = createWalletClient({ account: keeper, chain: baseSepolia, transport: http(config.baseSepoliaRpc) });
 
+// Rotation settings (from environment variables)
+// BATCHES example: [[1,2],[3,4],[5,6]]  = groups of asset ids that run together
+// BATCH_SECONDS example: 3600           = each group runs for one hour
+// SCAN_ROUNDS: how many recent rounds to check for open ones
+const BATCHES: number[][] = JSON.parse(process.env.BATCHES ?? "[]");
+const BATCH_SECONDS = Number(process.env.BATCH_SECONDS ?? 3600);
+const SCAN_ROUNDS = BigInt(process.env.SCAN_ROUNDS ?? 120);
+
 const REPORT_TYPES = {
   PriceReport: [
     { name: "assetId", type: "uint32" },
@@ -24,8 +32,16 @@ const REPORT_TYPES = {
 type Pending = { roundId: bigint; assetId: number; lockTime: number; endTime: number };
 const pending = new Map<string, Pending>();
 const nextCreateAt = new Map<string, number>();
+let lastBatchKey = "";
 
 export const pendingCount = () => pending.size;
+
+/** Which asset ids may open new rounds right now. Empty BATCHES means all assets run. */
+export function activeAssetIds(now: number): number[] {
+  if (BATCHES.length === 0) return config.assets.map((a) => a.id);
+  const idx = Math.floor(now / BATCH_SECONDS) % BATCHES.length;
+  return BATCHES[idx];
+}
 
 /** Stops the worker from running with the wrong contracts or missing permissions. */
 export async function bootChecks() {
@@ -48,7 +64,7 @@ export async function bootChecks() {
 /** Rebuilds the list of open rounds from chain state. Safe to run after a restart. */
 export async function refreshPending() {
   const next = await pub.readContract({ address: config.market, abi: marketAbi, functionName: "nextRoundId" });
-  const from = next > 60n ? next - 60n : 1n;
+  const from = next > SCAN_ROUNDS ? next - SCAN_ROUNDS : 1n;
   for (let id = from; id < next; id++) {
     const r = await pub.readContract({ address: config.market, abi: marketAbi, functionName: "getRound", args: [id] });
     const key = id.toString();
@@ -60,9 +76,18 @@ export async function refreshPending() {
   }
 }
 
-/** Opens a new round per asset and duration whenever the previous one has ended. */
+/** Opens a round per active asset and duration whenever the previous one has ended. */
 export async function keeperTick(now: number) {
+  const active = new Set(activeAssetIds(now));
+  const batchKey = [...active].sort((x, y) => x - y).join(",");
+  if (batchKey !== lastBatchKey) {
+    lastBatchKey = batchKey;
+    log(`active batch: asset ids ${batchKey}`);
+  }
+
   for (const a of config.assets) {
+    if (!active.has(a.id)) continue;
+
     for (const d of config.durations) {
       const key = `${a.id}:${d}`;
       if (now < (nextCreateAt.get(key) ?? 0)) continue;
