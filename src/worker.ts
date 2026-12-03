@@ -16,10 +16,8 @@ const wallet = createWalletClient({ account: keeper, chain: baseSepolia, transpo
 
 // Rotation settings (from environment variables)
 // BATCHES example: [[1,2],[3,4],[5,6]]  = groups of asset ids that run together
-// BATCH_SECONDS example: 3600           = each group runs for one hour
 // SCAN_ROUNDS: how many recent rounds to check for open ones
 const BATCHES: number[][] = JSON.parse(process.env.BATCHES ?? "[]");
-const BATCH_SECONDS = Number(process.env.BATCH_SECONDS ?? 3600);
 const SCAN_ROUNDS = BigInt(process.env.SCAN_ROUNDS ?? 120);
 
 const REPORT_TYPES = {
@@ -34,7 +32,11 @@ const REPORT_TYPES = {
 type Pending = { roundId: bigint; assetId: number; lockTime: number; endTime: number };
 const pending = new Map<string, Pending>();
 const nextCreateAt = new Map<string, number>();
-let lastBatchKey = "";
+let batchIdx = 0; // which group in BATCHES is running
+let batchStartedAt = 0;
+let batchKeyLogged = "";
+const cycleOpened = new Set<string>(); // "assetId:duration" already opened in the running batch
+const NO_PRICE_TIMEOUT = 180; // seconds before a batch with no openable rounds moves on
 
 // One queue for every keeper transaction. Each send waits for its receipt before the next starts,
 // so two transactions can never use the same nonce.
@@ -53,11 +55,10 @@ function sendKeeperTx(build: (nonce: number) => Promise<Hex>): Promise<Hex> {
 
 export const pendingCount = () => pending.size;
 
-/** Which asset ids may open new rounds right now. Empty BATCHES means all assets run. */
-export function activeAssetIds(now: number): number[] {
+/** The asset ids of the batch that is running now. Empty BATCHES means all assets run. */
+export function activeAssetIds(): number[] {
   if (BATCHES.length === 0) return config.assets.map((a) => a.id);
-  const idx = Math.floor(now / BATCH_SECONDS) % BATCHES.length;
-  return BATCHES[idx];
+  return BATCHES[batchIdx];
 }
 
 /** Stops the worker from running with the wrong contracts or missing permissions. */
@@ -93,12 +94,28 @@ export async function refreshPending() {
   }
 }
 
-/** Opens a round per active asset and duration whenever the previous one has ended. */
+/**
+ * Runs one batch at a time. A batch opens one round per asset and duration,
+ * and the next batch starts only after every round in the running batch has settled.
+ */
 export async function keeperTick(now: number) {
-  const active = new Set(activeAssetIds(now));
+  if (BATCHES.length > 0 && batchStartedAt === 0) batchStartedAt = now;
+
+  if (BATCHES.length > 0) {
+    const running = new Set(activeAssetIds());
+    const stillRunning = [...pending.values()].some((p) => running.has(p.assetId));
+    const emptyTimeout = cycleOpened.size === 0 && now - batchStartedAt > NO_PRICE_TIMEOUT;
+    if (!stillRunning && (cycleOpened.size > 0 || emptyTimeout)) {
+      batchIdx = (batchIdx + 1) % BATCHES.length;
+      cycleOpened.clear();
+      batchStartedAt = now;
+    }
+  }
+
+  const active = new Set(activeAssetIds());
   const batchKey = [...active].sort((x, y) => x - y).join(",");
-  if (batchKey !== lastBatchKey) {
-    lastBatchKey = batchKey;
+  if (batchKey !== batchKeyLogged) {
+    batchKeyLogged = batchKey;
     log(`active batch: asset ids ${batchKey}`);
   }
 
@@ -117,6 +134,7 @@ export async function keeperTick(now: number) {
 
 async function openRound(a: AssetConfig, d: number, now: number) {
   const key = `${a.id}:${d}`;
+  if (cycleOpened.has(key)) return;
   if (now < (nextCreateAt.get(key) ?? 0)) return;
 
   const lockTime = now + config.betWindow;
@@ -134,16 +152,23 @@ async function openRound(a: AssetConfig, d: number, now: number) {
 
   if (config.dryRun) {
     log(`DRY RUN: would open ${a.ticker} ${d}s round, lock ${lockTime}`);
-  } else {
-    const hash = await sendKeeperTx((nonce) =>
-      wallet.writeContract({
-        address: config.market, abi: marketAbi, functionName: "createRound",
-        args: [a.id, BigInt(lockTime), d], nonce,
-      })
-    );
-    log(`opened ${a.ticker} ${d}s round, tx ${hash}`);
+    cycleOpened.add(key);
+    return;
   }
-  nextCreateAt.set(key, endTime);
+
+  const hash = await sendKeeperTx((nonce) =>
+    wallet.writeContract({
+      address: config.market, abi: marketAbi, functionName: "createRound",
+      args: [a.id, BigInt(lockTime), d], nonce,
+    })
+  );
+
+  // Transactions are serialized, so the round we just created is the latest one
+  const next = await pub.readContract({ address: config.market, abi: marketAbi, functionName: "nextRoundId" });
+  const roundId = next - 1n;
+  pending.set(roundId.toString(), { roundId, assetId: a.id, lockTime, endTime });
+  cycleOpened.add(key);
+  log(`opened ${a.ticker} ${d}s round ${roundId}, tx ${hash}`);
 }
 
 async function signReport(assetId: number, timestamp: number, snap: Snapshot) {
